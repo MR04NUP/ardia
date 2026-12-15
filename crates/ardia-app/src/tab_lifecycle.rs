@@ -713,6 +713,7 @@ pub struct LifecycleBook {
     pub(crate) history_bound: HashSet<TabId>,
     pub(crate) profiles: crate::idle_profiles::ProfileUnloading,
     pub(crate) busy: crate::busy_tabs::BusyBook,
+    pub(crate) spare: crate::spare_renderer::SpareRendererBook,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -733,7 +734,7 @@ impl LifecycleBook {
         self.booted_at.get_or_insert(now);
     }
 
-    fn settled(&self, now: Instant) -> bool {
+    pub(crate) fn settled(&self, now: Instant) -> bool {
         self.booted_at
             .is_some_and(|booted| now.duration_since(booted) >= LAUNCH_SETTLES_AFTER)
     }
@@ -1163,6 +1164,7 @@ impl AppCoordinator {
         self.push_memory_saver();
         self.update_battery_saver(false, true);
         self.load_profiles_eagerly();
+        delay_then(self.weak(), LAUNCH_SETTLES_AFTER, |app| app.mark_dirty());
         let launched_at = ardia_state::store::now_ms();
         delay_then(self.weak(), RECENT_TABS_AFTER, move |app| {
             app.reload_recent_tabs(launched_at)

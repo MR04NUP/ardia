@@ -202,6 +202,7 @@ pub mod sidebar_edge;
 pub mod site;
 #[cfg(test)]
 pub(crate) use ardia_fs::sparse_files;
+pub mod spare_renderer;
 pub mod spawn;
 pub mod strip_follow;
 pub mod symbols;

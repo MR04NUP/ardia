@@ -436,6 +436,7 @@ impl AppCoordinator {
             }
         }
         self.bridge.lock().lifecycle.end_pass();
+        self.warm_spare_renderers(&state, &engine, primary.as_ref(), std::time::Instant::now());
         self.note_shown_tabs(&state, ardia_state::store::now_ms());
         self.release_closed_hidden_pages();
         if !primary_tabs_shown && self.primary_tabs_released(primary.is_some(), primary_tabs) {
