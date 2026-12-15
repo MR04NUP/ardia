@@ -782,6 +782,19 @@ impl LoadingPresence {
             .filter(|fill| fill.shown(now))
             .map(|fill| fill.frame(now))
     }
+
+    fn next_change_at(&self, now: Instant) -> Option<Instant> {
+        let long_show = self
+            .loading_since
+            .filter(|_| !self.long_counted)
+            .map(|since| since + LOADING_LONG_SHOW + LOADING_SHOW_AFTER);
+        let fill = self.fill.as_ref().and_then(|fill| fill.next_change_at(now));
+        [long_show, fill]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > now)
+            .min()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -912,6 +925,10 @@ impl PaneOverlays {
             .control
             .sync(&input.control, input.loading.reduce_motion, now);
         status || loading || control
+    }
+
+    pub fn next_change_at(&self, now: Instant) -> Option<Instant> {
+        self.loading.next_change_at(now)
     }
 
     pub fn first_time_over_empty_card(&mut self, tab: &TabId) -> bool {
@@ -2116,10 +2133,33 @@ mod tests {
     fn short_loads_never_show_the_pill() {
         let start = Instant::now();
         let mut pill = LoadingPresence::default();
-        assert!(pill.sync(load(true, 0.2), start));
+        assert!(!pill.sync(load(true, 0.2), start));
+        assert_eq!(pill.next_change_at(start), Some(start + LOADING_SHOW_AFTER));
         assert!(pill.frame(start).is_none());
         assert!(!pill.sync(load(false, 1.0), start + Duration::from_millis(100)));
         assert!(pill.frame(start + Duration::from_millis(100)).is_none());
+    }
+
+    #[test]
+    fn a_settled_pill_wakes_once_for_its_pulse_and_its_long_load_count() {
+        let start = Instant::now();
+        let mut pill = LoadingPresence::default();
+        pill.sync(load(true, 0.3), start);
+        assert_eq!(pill.next_change_at(start), Some(start + LOADING_SHOW_AFTER));
+        let shown = start + LOADING_SHOW_AFTER;
+        assert!(pill.sync(load(true, 0.3), shown));
+        let settled = shown + Duration::from_millis(300);
+        assert!(!pill.sync(load(true, 0.3), settled));
+        assert_eq!(
+            pill.next_change_at(settled),
+            Some(shown + crate::content::load_fill::PULSE_WAIT)
+        );
+        let pulsing = shown + Duration::from_secs(2);
+        assert!(pill.sync(load(true, 0.3), pulsing));
+        assert_eq!(
+            pill.next_change_at(pulsing),
+            Some(start + LOADING_LONG_SHOW + LOADING_SHOW_AFTER)
+        );
     }
 
     #[test]

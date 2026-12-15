@@ -169,6 +169,7 @@ pub struct BrowserWindowView {
     new_tab_linger: crate::window::new_tab_linger::NewTabLinger,
     new_tab_linger_task: Option<Task<()>>,
     glow_end_task: Option<(Instant, Task<()>)>,
+    overlay_wake: crate::content::load_fill::Wake,
     page_focus: Option<PageFocusWait>,
     commit_refocus_after_menu: Vec<TabId>,
     commit_refocus_in_flight: Vec<TabId>,
@@ -577,6 +578,7 @@ impl BrowserWindowView {
             new_tab_linger: Default::default(),
             new_tab_linger_task: None,
             glow_end_task: None,
+            overlay_wake: Default::default(),
             page_focus: None,
             commit_refocus_after_menu: Vec::new(),
             commit_refocus_in_flight: Vec::new(),
@@ -5726,6 +5728,13 @@ impl BrowserWindowView {
         {
             window.request_animation_frame();
         }
+        self.overlay_wake
+            .keep(self.overlays.next_change_at(now), |at| {
+                cx.spawn(async move |this, cx| {
+                    motion_clock::sleep_until(cx.background_executor().clone(), at).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                })
+            });
         self.drive_peek(&layout, peek_page_of(layout.page(), peek_lift), window, cx);
         let sidebar_edge = self.sync_sidebar_edge(&layout, window, cx);
         let natives = self.attach_natives(

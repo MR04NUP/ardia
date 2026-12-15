@@ -4,7 +4,7 @@ use crate::primitives::gradient_fill::gradient_fill;
 use crate::scale::px;
 use crate::sidebar::motion_clock;
 use gpui::{
-    App, ElementId, Hsla, IntoElement, ParentElement, RenderOnce, Styled, Window, div,
+    App, ElementId, Hsla, IntoElement, ParentElement, RenderOnce, Styled, Task, Window, div,
     prelude::FluentBuilder,
 };
 
@@ -463,10 +463,28 @@ impl LoadFill {
 
     pub fn animating(&self, now: Instant) -> bool {
         match self.phase {
-            Phase::Idle => self.loading_since.is_some(),
-            Phase::Loading => true,
+            Phase::Idle => false,
+            Phase::Loading => {
+                [self.filled, self.opacity, self.comet]
+                    .iter()
+                    .any(|glide| glide.running(now))
+                    || self.pulse_starts().is_some_and(|start| now >= start)
+            }
             Phase::Finishing => now < self.opacity.ends(),
         }
+    }
+
+    pub fn next_change_at(&self, now: Instant) -> Option<Instant> {
+        let due = match self.phase {
+            Phase::Idle => self.loading_since.map(|since| since + LASTING_AFTER),
+            Phase::Loading => self.pulse_starts(),
+            Phase::Finishing => None,
+        };
+        due.filter(|at| *at > now)
+    }
+
+    fn pulse_starts(&self) -> Option<Instant> {
+        self.waiting_since.map(|since| since + PULSE_WAIT)
     }
 
     pub fn shown(&self, now: Instant) -> bool {
@@ -680,6 +698,24 @@ pub fn edge_layers(
         })
 }
 
+#[derive(Default)]
+pub struct Wake(Option<(Instant, Task<()>)>);
+
+impl Wake {
+    pub fn keep(&mut self, at: Option<Instant>, spawn: impl FnOnce(Instant) -> Task<()>) {
+        match at {
+            None => self.0 = None,
+            Some(at) if self.0.as_ref().is_some_and(|(due, _)| *due == at) => {}
+            Some(at) => self.0 = Some((at, spawn(at))),
+        }
+    }
+}
+
+struct FieldFill {
+    fill: LoadFill,
+    wake: Wake,
+}
+
 #[derive(IntoElement)]
 pub struct FieldLoadFill {
     pub id: ElementId,
@@ -695,9 +731,20 @@ impl RenderOnce for FieldLoadFill {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let now = motion_clock::now();
         let still = cx.reduce_motion();
-        let state = window.use_keyed_state(self.id, cx, |_, _| LoadFill::new(now));
-        let (frame, shown, animating) = state.update(cx, |fill, _| {
+        let state = window.use_keyed_state(self.id, cx, |_, _| FieldFill {
+            fill: LoadFill::new(now),
+            wake: Wake::default(),
+        });
+        let view = window.current_view();
+        let (frame, shown, animating) = state.update(cx, |field, cx| {
+            let fill = &mut field.fill;
             fill.sync(self.loading, self.progress, self.width, now, still);
+            field.wake.keep(fill.next_change_at(now), |at| {
+                window.spawn(cx, async move |cx| {
+                    motion_clock::sleep_until(cx.background_executor().clone(), at).await;
+                    cx.update(|_, cx| cx.notify(view)).ok();
+                })
+            });
             (fill.frame(now), fill.shown(now), fill.animating(now))
         });
         if animating {
@@ -809,6 +856,51 @@ mod tests {
         still.sync(true, 0.4, 500.0, t0, true);
         still.sync(true, 0.4, 500.0, t0 + LASTING_AFTER, true);
         assert_eq!(still.pulse(t0 + Duration::from_secs(5)), 0.0);
+    }
+
+    #[test]
+    fn a_load_asks_for_frames_only_while_its_fill_moves() {
+        let t0 = Instant::now();
+        let mut fill = LoadFill::new(t0);
+        fill.sync(true, 0.4, 500.0, t0, false);
+        assert!(!fill.animating(t0));
+        assert_eq!(fill.next_change_at(t0), Some(t0 + LASTING_AFTER));
+        let shown = t0 + LASTING_AFTER;
+        fill.sync(true, 0.4, 500.0, shown, false);
+        assert!(fill.animating(shown));
+        let settled = shown + PROGRESS.max(SHOW);
+        assert!(!fill.animating(settled));
+        assert_eq!(fill.next_change_at(settled), Some(shown + PULSE_WAIT));
+        assert!(fill.animating(shown + PULSE_WAIT));
+        assert_eq!(fill.next_change_at(shown + PULSE_WAIT), None);
+        let stepped = shown + PULSE_WAIT + PULSE_PERIOD;
+        fill.sync(true, 0.5, 500.0, stepped, false);
+        assert!(fill.animating(stepped));
+        assert!(!fill.animating(stepped + PROGRESS));
+        assert_eq!(
+            fill.next_change_at(stepped + PROGRESS),
+            Some(stepped + PULSE_WAIT)
+        );
+        let done = stepped + PROGRESS;
+        fill.sync(false, 1.0, 500.0, done, false);
+        assert!(fill.animating(done + FINISH + HOLD));
+        assert!(!fill.animating(done + FINISH + HOLD + HIDE));
+        assert_eq!(fill.next_change_at(done), None);
+    }
+
+    #[test]
+    fn a_still_load_stops_asking_for_frames_once_it_fades_in() {
+        let t0 = Instant::now();
+        let mut fill = LoadFill::new(t0);
+        fill.sync(true, 0.4, 500.0, t0, true);
+        let shown = t0 + LASTING_AFTER;
+        fill.sync(true, 0.4, 500.0, shown, true);
+        assert!(fill.animating(shown));
+        assert!(!fill.animating(shown + SHOW));
+        assert_eq!(fill.next_change_at(shown + SHOW), None);
+        fill.sync(true, 0.6, 500.0, shown + SHOW, true);
+        assert!(!fill.animating(shown + SHOW));
+        assert!(!fill.animating(shown + Duration::from_secs(30)));
     }
 
     #[test]
