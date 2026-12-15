@@ -539,6 +539,39 @@ fn two_macs_pair_through_a_temporary_folder_and_send_a_tab() {
 
 #[test]
 #[cfg(unix)]
+fn quiet_cycles_back_off_to_the_cap_and_a_change_edit_or_activity_resets_them() {
+    let (_folder, a, b) = paired();
+    let quiet_run = |m: &Mac, n: usize| -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                m.cycles(1);
+                m.engine.schedule.lock().next_cycle_delay().as_secs()
+            })
+            .collect()
+    };
+    cycle(&[&a, &b, &a, &b]);
+    a.engine.note_store_edit();
+    assert_eq!(quiet_run(&a, 7), [30, 60, 120, 240, 300, 300, 300]);
+
+    a.engine.note_store_edit();
+    assert_eq!(a.engine.schedule.lock().next_cycle_delay().as_secs(), 15);
+    assert_eq!(quiet_run(&a, 2), [30, 60]);
+
+    add_tab(&b, "https://example.com/changed");
+    b.cycles(1);
+    assert_eq!(b.engine.schedule.lock().next_cycle_delay().as_secs(), 15);
+    assert_eq!(quiet_run(&a, 1), [15]);
+    assert_eq!(quiet_run(&a, 3), [30, 60, 120]);
+
+    let far = Instant::now() + Duration::from_secs(240);
+    a.engine.schedule.lock().due = Some(far);
+    a.engine.note_local_activity();
+    let schedule = a.engine.schedule.lock();
+    assert!(schedule.idle_cycles == 0 && schedule.due.is_some_and(|due| due < far));
+}
+
+#[test]
+#[cfg(unix)]
 fn restart_missing_key_unusable_folder_and_missing_chain_recovery() {
     {
         let (unusable, file) = (mac("Unusable"), tempfile::NamedTempFile::new().unwrap());

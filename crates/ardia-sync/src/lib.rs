@@ -61,6 +61,7 @@ use store::{CommitError, Durable, RealFs, StoreHandle};
 use vault::{ChainStatus, NewFolderError, Ubiquity, Vault};
 
 pub const CYCLE_MS: u64 = 15_000;
+pub const IDLE_CYCLE_CAP_MS: u64 = 300_000;
 pub const AFTER_EDIT_MS: u64 = 3_000;
 pub const QUIT_WAIT: Duration = Duration::from_secs(3);
 pub const CHAIN_OUTAGE: &str = "chainOutage";
@@ -96,6 +97,22 @@ struct Schedule {
     force_passwords: bool,
     stop: bool,
     running: bool,
+    idle_cycles: u32,
+}
+
+impl Schedule {
+    fn next_cycle_delay(&self) -> Duration {
+        let doubled = CYCLE_MS.saturating_mul(1 << self.idle_cycles.min(16));
+        Duration::from_millis(doubled.min(IDLE_CYCLE_CAP_MS))
+    }
+
+    fn note_cycle(&mut self, found_changes: bool) {
+        self.idle_cycles = if found_changes {
+            0
+        } else {
+            self.idle_cycles.saturating_add(1)
+        };
+    }
 }
 
 pub type StatusSink = Arc<dyn Fn(&SyncEngine) + Send + Sync>;
@@ -126,6 +143,7 @@ pub struct SyncEngine {
     schedule: Arc<Mutex<Schedule>>,
     wake: Arc<Condvar>,
     stopping: AtomicBool,
+    cycle_found_changes: AtomicBool,
     remote_edits: Mutex<()>,
     folder_op: AtomicBool,
     drive_sign_in: AtomicBool,
@@ -446,6 +464,7 @@ impl SyncEngine {
             schedule: Arc::new(Mutex::new(Schedule::default())),
             wake: Arc::new(Condvar::new()),
             stopping: AtomicBool::new(false),
+            cycle_found_changes: AtomicBool::new(false),
             remote_edits: Mutex::new(()),
             folder_op: AtomicBool::new(false),
             drive_sign_in: AtomicBool::new(false),
@@ -992,6 +1011,7 @@ impl SyncEngine {
 
     pub fn schedule(&self, delay: Duration) {
         let mut schedule = self.schedule.lock();
+        schedule.idle_cycles = 0;
         let due = Instant::now() + delay;
         schedule.due = Some(schedule.due.map_or(due, |known| known.min(due)));
         self.wake.notify_all();
@@ -1210,6 +1230,7 @@ impl SyncEngine {
         }
         let mut schedule = self.schedule.lock();
         schedule.force_passwords = true;
+        schedule.idle_cycles = 0;
         if schedule.running {
             schedule.again = true;
         }
@@ -1295,6 +1316,7 @@ impl SyncEngine {
                     self.cycle_scopes(&vault, &device, setup.as_ref(), retiring, force_passwords)
                 })
         });
+        let found_changes = self.cycle_found_changes.swap(false, Ordering::AcqRel);
         let broken = self.inner.lock().writer.take_broken();
         match broken {
             Some(CommitError::Stale) => {
@@ -1330,6 +1352,9 @@ impl SyncEngine {
                     }
                     note_chain_healthy(&mut doc, &folder);
                 }
+                self.schedule
+                    .lock()
+                    .note_cycle(found_changes || pending > 0);
                 self.publish(Some(EngineStatus {
                     state: SyncState::Updated,
                     error: None,
@@ -1338,6 +1363,7 @@ impl SyncEngine {
                 }));
             }
             Err(problem) => {
+                self.schedule.lock().note_cycle(true);
                 self.cycle_failed(problem, &vault, &folder, consent.as_ref(), was_offline)
             }
         }
@@ -1791,6 +1817,9 @@ impl SyncEngine {
         };
         if let Ok(cycle) = &result {
             note_cycle_work(cycle.snapshot_bytes, cycle.reapplied);
+            if cycle.published > 0 || cycle.changed > 0 || cycle.compacted {
+                self.cycle_found_changes.store(true, Ordering::Release);
+            }
         }
         let session_writes = take_session_base_writes(&mut state);
         session_marks::moved(&mut doc.lock(), writer, session_writes);
@@ -2654,6 +2683,19 @@ impl SyncEngine {
         self.keys.words()
     }
 
+    pub fn note_local_activity(&self) {
+        let mut schedule = self.schedule.lock();
+        if schedule.idle_cycles == 0 {
+            return;
+        }
+        schedule.idle_cycles = 0;
+        let base = Instant::now() + Duration::from_millis(CYCLE_MS);
+        if schedule.due.is_some_and(|due| due > base) {
+            schedule.due = Some(base);
+            self.wake.notify_all();
+        }
+    }
+
     pub fn note_store_edit(&self) {
         if self.enabled() && !self.schedule.lock().running {
             self.schedule(Duration::from_millis(AFTER_EDIT_MS));
@@ -2992,7 +3034,7 @@ fn run_loop(
             let delay = if std::mem::take(&mut schedule.again) {
                 Duration::ZERO
             } else {
-                Duration::from_millis(CYCLE_MS)
+                schedule.next_cycle_delay()
             };
             schedule.due = Some(Instant::now() + delay);
         }

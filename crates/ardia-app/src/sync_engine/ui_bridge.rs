@@ -530,6 +530,7 @@ fn watch_store(coordinator: &AppCoordinator, engine: &Arc<SyncEngine>) {
                 if !engine.enabled() {
                     return;
                 }
+                engine.note_local_activity();
                 let closes = super::adapters::pinned::open_tabs::closed_open_tabs(
                     &prev,
                     &update.state,
