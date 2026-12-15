@@ -125,11 +125,13 @@ impl DiskWriter {
         let Some(file) = self.file.as_mut() else {
             return;
         };
+        let mut batch = String::with_capacity(lines.iter().map(|line| line.len() + 1).sum());
         for line in lines {
-            if writeln!(file, "{line}").is_err() {
-                self.reset();
-                return;
-            }
+            batch.push_str(line);
+            batch.push('\n');
+        }
+        if file.write_all(batch.as_bytes()).is_err() {
+            self.reset();
         }
     }
 }
@@ -153,6 +155,7 @@ enum DiskOp {
 
 struct Inner {
     path: Option<PathBuf>,
+    recording: bool,
     disk_bytes: u64,
     next_seq: u64,
     earliest_seq: u64,
@@ -211,6 +214,7 @@ impl EventJournal {
         Self {
             inner: Mutex::new(Inner {
                 path,
+                recording: true,
                 disk_bytes,
                 next_seq,
                 earliest_seq,
@@ -227,6 +231,7 @@ impl EventJournal {
         Self {
             inner: Mutex::new(Inner {
                 path: None,
+                recording: true,
                 disk_bytes: 0,
                 next_seq: 1,
                 earliest_seq: 1,
@@ -294,6 +299,20 @@ impl EventJournal {
         prime_diff(&mut inner.diff, state);
     }
 
+    pub fn set_recording(&self, on: bool) {
+        let mut inner = self.inner.lock();
+        if on == inner.recording {
+            return;
+        }
+        if on && let Some(last) = inner.diff.last.clone() {
+            prime_diff(&mut inner.diff, &last);
+        }
+        if !on {
+            inner.diff.tab_urls.clear();
+        }
+        inner.recording = on;
+    }
+
     pub fn latest_cursor(&self) -> u64 {
         self.inner.lock().next_seq.saturating_sub(1)
     }
@@ -328,6 +347,7 @@ impl EventJournal {
                 prime_diff(&mut inner.diff, state);
                 return Vec::new();
             };
+            let recording = inner.recording;
             let mut produced: Vec<(&'static str, Value)> = Vec::new();
             let mut deleted_profiles = Vec::new();
             let mut purged_profile_ids: BTreeSet<String> = BTreeSet::new();
@@ -335,7 +355,7 @@ impl EventJournal {
             let mut topics: Vec<&'static str> = Vec::new();
             let mut changed_tabs = Vec::new();
             let mut removed_tabs = Vec::new();
-            if !Arc::ptr_eq(&previous.tabs, &state.tabs) {
+            if recording && !Arc::ptr_eq(&previous.tabs, &state.tabs) {
                 for (id, tab) in state.tabs.iter() {
                     if previous
                         .tabs
@@ -384,9 +404,10 @@ impl EventJournal {
                 }
             }
             let mut changed_windows = Vec::new();
-            if !Arc::ptr_eq(&previous.windows, &state.windows)
-                || !Arc::ptr_eq(&previous.window_order, &state.window_order)
-                || !Arc::ptr_eq(&previous.focus_order, &state.focus_order)
+            if recording
+                && (!Arc::ptr_eq(&previous.windows, &state.windows)
+                    || !Arc::ptr_eq(&previous.window_order, &state.window_order)
+                    || !Arc::ptr_eq(&previous.focus_order, &state.focus_order))
             {
                 for (id, window) in state.windows.iter() {
                     if !non_private_window(state, id) {
@@ -462,7 +483,7 @@ impl EventJournal {
             if closed_changed {
                 topics.push("closed");
             }
-            if !topics.is_empty() {
+            if recording && !topics.is_empty() {
                 produced.push((
                     "changed",
                     json!({

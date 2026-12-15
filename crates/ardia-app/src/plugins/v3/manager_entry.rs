@@ -44,16 +44,31 @@ impl Manager {
         &self,
         change: impl FnOnce(&mut grants::GrantBook) -> T,
     ) -> (T, u64) {
-        let mut book = self.book.lock();
-        let before = book.landed();
-        let changed = change(&mut book);
-        let landed = book.landed();
-        if landed != before {
-            for entry in self.plugins.lock().values_mut() {
-                entry.unsaved.clear();
+        let written = {
+            let mut book = self.book.lock();
+            let before = book.landed();
+            let changed = change(&mut book);
+            let landed = book.landed();
+            if landed != before {
+                for entry in self.plugins.lock().values_mut() {
+                    entry.unsaved.clear();
+                }
             }
-        }
-        (changed, landed)
+            (changed, landed)
+        };
+        self.refresh_journal_recording();
+        written
+    }
+
+    pub(super) fn refresh_journal_recording(&self) {
+        let book = self.book.lock();
+        let any_installed_enabled = self.plugins.lock().iter().any(|(id, entry)| {
+            entry.found.manifest.as_ref().is_ok_and(|manifest| {
+                book.get(id)
+                    .is_some_and(|granted| grants::effective(manifest, granted).enabled)
+            })
+        });
+        self.journal.set_recording(any_installed_enabled);
     }
 
     #[cfg(all(test, unix))]

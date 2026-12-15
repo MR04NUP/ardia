@@ -158,6 +158,10 @@ struct World {
 
 impl World {
     fn new() -> World {
+        Self::with_grants_persisted(false)
+    }
+
+    fn with_grants_persisted(persist_grants: bool) -> World {
         let host = ardia_ui::MockUiHost::fresh();
         let window = host
             .open_window(WindowKind::Main, Some("https://example.com/docs"))
@@ -179,7 +183,7 @@ impl World {
                 data_dir: data.path().to_path_buf(),
                 config_dir: config.path().to_path_buf(),
                 isolated: true,
-                persist_grants: false,
+                persist_grants,
             },
             env.clone(),
             sink.clone(),
@@ -1941,6 +1945,12 @@ void run();
 #[test]
 fn durable_event_journal_catches_up_after_downtime_and_wipes_deleted_profile_storage() {
     let world = World::new();
+    world.plugin(
+        "journal-keeper",
+        manifest("journal-keeper", json!({})),
+        &[("main.ts", "")],
+    );
+    world.approve("journal-keeper");
     let extra_profile = ardia_state::ProfileId::new("work-temp");
     world
         .env
@@ -1988,7 +1998,12 @@ void run();
         )],
     );
 
-    let card = world.manager.disclosures().remove(0);
+    let card = world
+        .manager
+        .disclosures()
+        .into_iter()
+        .find(|card| card.id == "catchup-plugin")
+        .expect("a card for the catch-up plugin");
     assert!(
         card.items
             .iter()
@@ -2021,6 +2036,71 @@ void run();
         !profile_dir.exists(),
         "host must automatically wipe per-profile plugin storage when a profile is deleted"
     );
+    world.manager.shutdown();
+}
+
+fn open_tab(world: &World, url: &str) {
+    world
+        .env
+        .store
+        .dispatch(Action::NewTab {
+            window: world.window.clone(),
+            tab: NewTab {
+                url: Some(url.into()),
+                ..NewTab::default()
+            },
+        })
+        .unwrap();
+}
+
+#[test]
+fn event_journal_writes_tab_urls_to_disk_only_while_a_plugin_is_enabled() {
+    let world = World::with_grants_persisted(true);
+    let journal = world
+        .data
+        .path()
+        .join(super::grants::GRANTS_FOLDER)
+        .join(super::event_journal::JOURNAL_FILE);
+    let written = || std::fs::read_to_string(&journal).unwrap_or_default();
+
+    world.title(&world.active(), "Title with no plugins");
+    open_tab(&world, "https://no-plugins.example/");
+    world.manager.flush_journal();
+    assert!(
+        !journal.exists(),
+        "tab changes with no plugins must not reach the journal: {}",
+        written()
+    );
+
+    world.plugin("reader", manifest("reader", json!({})), &[("main.ts", "")]);
+    world.manager.flush_journal();
+    assert!(
+        !journal.exists(),
+        "an installed plugin that isn't turned on must not start the journal"
+    );
+
+    world.approve("reader");
+    open_tab(&world, "https://while-enabled.example/");
+    world.manager.flush_journal();
+    let enabled = written();
+    assert!(
+        enabled.contains("https://while-enabled.example/"),
+        "{enabled}"
+    );
+    assert!(enabled.contains("\"changed\""), "{enabled}");
+    assert!(!enabled.contains("no-plugins.example"), "{enabled}");
+    assert!(!enabled.contains("Title with no plugins"), "{enabled}");
+
+    assert_eq!(
+        world
+            .manager
+            .set_grant("reader", AccessToggle::Enabled, false),
+        Ok(true)
+    );
+    open_tab(&world, "https://after-turning-off.example/");
+    world.manager.flush_journal();
+    let after = written();
+    assert!(!after.contains("after-turning-off.example"), "{after}");
     world.manager.shutdown();
 }
 

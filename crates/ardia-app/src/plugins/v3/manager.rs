@@ -155,6 +155,7 @@ impl Manager {
             &config.data_dir,
             config.persist_grants,
         ));
+        journal.set_recording(book.any_enabled());
         #[cfg(test)]
         let tree_hashes_before = crate::plugins::official::tree_hashes_beneath(
             &discovery::roots(&config.data_dir, &config.config_dir)[1].0,
@@ -427,6 +428,7 @@ impl Manager {
                 .lock()
                 .retain(|id, entry| entry.running.is_some() || listed.contains(id));
         }
+        self.refresh_journal_recording();
         for name in fresh {
             self.env.toast(
                 &format!("{name} wants access"),
