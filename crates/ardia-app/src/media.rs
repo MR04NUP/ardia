@@ -79,6 +79,100 @@ pub struct MediaState {
     pub full_screen_pip_hold: FullScreenPipHold,
     pub webkit_faults: crate::webkit::telemetry::SessionFaults,
     generation: u64,
+    autoplay_lookups: HashMap<TabId, AutoplayLookup>,
+    autoplay_epoch: u64,
+    autoplay_tickets: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AutoplayQuestion {
+    origin: String,
+    everywhere: bool,
+    epoch: u64,
+}
+
+#[derive(Debug)]
+enum AutoplayAnswer {
+    Asking { ticket: u64, frames: Vec<String> },
+    Known(bool),
+}
+
+#[derive(Debug)]
+struct AutoplayLookup {
+    question: AutoplayQuestion,
+    answer: AutoplayAnswer,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutoplayStep {
+    Ask(u64),
+    Wait,
+    Answer(bool),
+}
+
+impl MediaState {
+    fn ask_autoplay(
+        &mut self,
+        tab: &TabId,
+        origin: String,
+        everywhere: bool,
+        frame: String,
+        main_frame: bool,
+    ) -> AutoplayStep {
+        let question = AutoplayQuestion {
+            origin,
+            everywhere,
+            epoch: self.autoplay_epoch,
+        };
+        let mut waiting = Vec::new();
+        if let Some(lookup) = self.autoplay_lookups.get_mut(tab) {
+            let reusable = !main_frame && lookup.question == question;
+            match &mut lookup.answer {
+                AutoplayAnswer::Known(blocked) if reusable => {
+                    return AutoplayStep::Answer(*blocked);
+                }
+                AutoplayAnswer::Asking { frames, .. } if reusable => {
+                    frames.push(frame);
+                    return AutoplayStep::Wait;
+                }
+                AutoplayAnswer::Asking { frames, .. } => waiting = std::mem::take(frames),
+                AutoplayAnswer::Known(_) => {}
+            }
+        }
+        self.autoplay_tickets += 1;
+        let ticket = self.autoplay_tickets;
+        waiting.push(frame);
+        self.autoplay_lookups.insert(
+            tab.clone(),
+            AutoplayLookup {
+                question,
+                answer: AutoplayAnswer::Asking {
+                    ticket,
+                    frames: waiting,
+                },
+            },
+        );
+        AutoplayStep::Ask(ticket)
+    }
+
+    fn settle_autoplay(&mut self, tab: &TabId, ticket: u64, blocked: bool) -> Vec<String> {
+        let Some(lookup) = self.autoplay_lookups.get_mut(tab) else {
+            return Vec::new();
+        };
+        let frames = match &mut lookup.answer {
+            AutoplayAnswer::Asking {
+                ticket: asked,
+                frames,
+            } if *asked == ticket => std::mem::take(frames),
+            _ => return Vec::new(),
+        };
+        if lookup.question.epoch == self.autoplay_epoch {
+            lookup.answer = AutoplayAnswer::Known(blocked);
+        } else {
+            self.autoplay_lookups.remove(tab);
+        }
+        frames
+    }
 }
 
 pub const AUTOPLAY_BLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -329,12 +423,29 @@ impl AppCoordinator {
             return;
         };
         let everywhere = state.settings.block_autoplay_everywhere;
+        let frame = message.frame_id.clone();
+        let step = self.bridge.lock().media.ask_autoplay(
+            tab,
+            origin.clone(),
+            everywhere,
+            frame.clone(),
+            message.main_frame,
+        );
+        let ticket = match step {
+            AutoplayStep::Ask(ticket) => ticket,
+            AutoplayStep::Wait => return,
+            AutoplayStep::Answer(blocked) => {
+                if blocked {
+                    self.send_page_config(tab, &frame);
+                }
+                return;
+            }
+        };
         let reply = Services::new(engine.as_ref(), &dir)
             .sites()
             .settings(&origin);
         let me = self.weak();
         let tab = tab.clone();
-        let frame = message.frame_id.clone();
         self.spawn(async move {
             let settings = match reply.await {
                 Ok(value) => value,
@@ -343,13 +454,25 @@ impl AppCoordinator {
                     Value::Null
                 }
             };
-            if !autoplay_blocked(&settings, everywhere) {
+            let blocked = autoplay_blocked(&settings, everywhere);
+            let Some(me) = me.upgrade() else {
                 return;
-            }
-            if let Some(me) = me.upgrade() {
-                me.send_page_config(&tab, &frame);
+            };
+            let frames = me
+                .bridge
+                .lock()
+                .media
+                .settle_autoplay(&tab, ticket, blocked);
+            if blocked {
+                for frame in frames {
+                    me.send_page_config(&tab, &frame);
+                }
             }
         });
+    }
+
+    pub(crate) fn forget_autoplay_answers(&self) {
+        self.bridge.lock().media.autoplay_epoch += 1;
     }
 
     fn send_page_config(&self, tab: &TabId, frame: &str) {
@@ -405,6 +528,7 @@ impl AppCoordinator {
             media.frames.remove(tab);
             media.waking.remove(tab);
             media.autoplay_blocked_at.remove(tab);
+            media.autoplay_lookups.remove(tab);
             media.full_screen_refused_at.remove(tab);
             media.pip_kinds.remove(tab);
             let pip = media.book.pip_open.contains(tab);
@@ -863,6 +987,85 @@ mod autoplay_tests {
         assert!(!autoplay_blocked(&default, false));
         assert!(autoplay_blocked(&json!(null), true));
         assert!(!autoplay_blocked(&json!(null), false));
+    }
+}
+
+#[cfg(test)]
+mod autoplay_lookup_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ardia_engine::{EngineEvent, EngineTabId, PageMessage};
+    use serde_json::json;
+
+    use crate::tab_lifecycle::tests::World;
+
+    fn hello(world: &World, tab: EngineTabId, frame: &str) {
+        world.engine.emit(EngineEvent::PageMessage {
+            tab,
+            message: PageMessage {
+                kind: "hello".into(),
+                json: "{}".into(),
+                frame_id: frame.into(),
+                main_frame: frame.is_empty(),
+                origin: None,
+            },
+        });
+        world.pump();
+        world.app.poll_parked();
+    }
+
+    fn configured_frames(world: &World, tab: EngineTabId) -> Vec<String> {
+        world
+            .engine
+            .page_calls(tab)
+            .into_iter()
+            .filter(|(kind, _, json)| kind == "config" && json.contains("\"blockAutoplay\":true"))
+            .map(|(_, frame, _)| frame)
+            .collect()
+    }
+
+    #[test]
+    fn a_page_and_its_frames_share_one_autoplay_lookup_until_it_goes_stale() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = World::new(1);
+        let tab = world.engine_tab(&world.hidden[0]);
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counted = lookups.clone();
+        world
+            .engine
+            .set_service_handler("ac_site_settings_get", move |_, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "autoplay": { "value": "block", "isDefault": false } }))
+            });
+        world.engine.gate().hold_services(&["ac_site_settings_get"]);
+        hello(&world, tab, "");
+        for frame in ["ad-1", "ad-2", "ad-3"] {
+            hello(&world, tab, frame);
+        }
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert!(configured_frames(&world, tab).is_empty());
+        world.engine.gate().stop_holding();
+        world.engine.gate().release_all();
+        world.pump();
+        world.app.poll_parked();
+        assert_eq!(configured_frames(&world, tab), ["", "ad-1", "ad-2", "ad-3"]);
+        hello(&world, tab, "ad-4");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            configured_frames(&world, tab).last().map(String::as_str),
+            Some("ad-4")
+        );
+        world.app.forget_autoplay_answers();
+        hello(&world, tab, "ad-5");
+        assert_eq!(lookups.load(Ordering::SeqCst), 2);
+        hello(&world, tab, "");
+        hello(&world, tab, "ad-6");
+        assert_eq!(lookups.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            configured_frames(&world, tab),
+            ["", "ad-1", "ad-2", "ad-3", "ad-4", "ad-5", "", "ad-6"]
+        );
     }
 }
 

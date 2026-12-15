@@ -130,8 +130,12 @@ fn set(c: &AppCoordinator, _: u64, p: Value, done: Done) {
         .set_setting(&origin, &kind, &value);
     let engine = t.engine.clone();
     let dir = t.dir.clone();
+    let me = c.weak();
     later(c, done, async move {
         write.await.map_err(engine_failed)?;
+        if let Some(me) = me.upgrade() {
+            me.forget_autoplay_answers();
+        }
         let after = settings_of(
             Services::new(engine.as_ref(), &dir)
                 .sites()
@@ -163,8 +167,12 @@ fn reset(c: &AppCoordinator, _: u64, p: Value, done: Done) {
     let reply = Services::new(t.engine.as_ref(), &t.dir)
         .sites()
         .reset(&origin);
+    let me = c.weak();
     later(c, done, async move {
         reply.await.map_err(engine_failed)?;
+        if let Some(me) = me.upgrade() {
+            me.forget_autoplay_answers();
+        }
         Ok(json!({ "ok": true }))
     });
 }

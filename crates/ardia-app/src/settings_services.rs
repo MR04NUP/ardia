@@ -727,6 +727,10 @@ impl AppCoordinator {
                     | SettingsCall::UninstallExtension { .. }
                     | SettingsCall::InstallUnpackedExtension { .. }
             );
+            let changes_site_settings = matches!(
+                call,
+                SettingsCall::SetSiteSetting { .. } | SettingsCall::ResetSite { .. }
+            );
             let result: Result<Value, String> = match call {
                 SettingsCall::UnlockPasswords(_) => {
                     let reply = services.passwords().unlock().await;
@@ -893,6 +897,9 @@ impl AppCoordinator {
                 }
                 if result.is_ok() && installs {
                     ardia_telemetry::counts::count("unpacked_extension_installs");
+                }
+                if result.is_ok() && changes_site_settings {
+                    me.forget_autoplay_answers();
                 }
                 if result.is_ok() && changes_extensions {
                     me.refresh_toolbar_extensions(Some(&dir));

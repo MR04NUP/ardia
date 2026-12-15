@@ -542,7 +542,10 @@ impl AppCoordinator {
                 return;
             };
             match saved {
-                Ok(_) => once_saved(&me),
+                Ok(_) => {
+                    me.forget_autoplay_answers();
+                    once_saved(&me);
+                }
                 Err(problem) => log::warn!("the site setting wasn't saved: {problem}"),
             }
             me.reload_site_settings(&tab);
