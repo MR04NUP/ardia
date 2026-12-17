@@ -247,6 +247,7 @@ pub struct CommandPanel {
     remote_sites: Vec<(String, String)>,
     remote_for: String,
     remote_round: u64,
+    remote_task: Option<gpui::Task<()>>,
     typed: String,
     edited: bool,
     completion: String,
@@ -506,6 +507,7 @@ impl CommandPanel {
             remote_sites: Vec::new(),
             remote_for: String::new(),
             remote_round: 0,
+            remote_task: None,
             typed: String::new(),
             edited: false,
             completion: String::new(),
@@ -619,6 +621,7 @@ impl CommandPanel {
         self.remote_sites.clear();
         self.remote_for.clear();
         self.remote_round = self.remote_round.wrapping_add(1);
+        self.remote_task = None;
         self.shown_rows_key = None;
         self.waiting_rows = None;
         self.hosts = None;
@@ -1663,6 +1666,7 @@ impl CommandPanel {
 
     pub fn begin_remote(&mut self, state: &BrowserState, window: &WindowId) -> Option<RemoteAsk> {
         self.remote_round = self.remote_round.wrapping_add(1);
+        self.remote_task = None;
         let (profile, url, key) = self.remote_request(state, window)?;
         Some(RemoteAsk {
             profile,
@@ -1670,6 +1674,10 @@ impl CommandPanel {
             key,
             round: self.remote_round,
         })
+    }
+
+    pub fn keep_remote_task(&mut self, task: gpui::Task<()>) {
+        self.remote_task = Some(task);
     }
 
     pub fn take_remote(

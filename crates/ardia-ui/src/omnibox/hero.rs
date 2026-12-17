@@ -96,6 +96,7 @@ pub fn panel_variant(
 }
 
 pub const PROVIDER_DEADLINE_MS: u64 = 1500;
+pub const ENGINE_SUGGEST_DEBOUNCE_MS: u64 = 80;
 pub const HOOK_PROVIDER_PREFIX: &str = "hook:";
 
 impl BrowserWindowView {
@@ -324,10 +325,12 @@ impl BrowserWindowView {
         let Some(ask) = self.panel.begin_remote(&state, &self.window_id) else {
             return;
         };
-        let reply = self
-            .host
-            .search_suggestions(ask.profile.clone(), ask.url.clone());
-        cx.spawn_in(window, async move |view, cx| {
+        let host = std::sync::Arc::clone(&self.host);
+        let task = cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(ENGINE_SUGGEST_DEBOUNCE_MS))
+                .await;
+            let reply = host.search_suggestions(ask.profile.clone(), ask.url.clone());
             let body = reply.await.ok().flatten();
             let _ = view.update_in(cx, |this, _, cx| {
                 let state = std::sync::Arc::clone(&this.state);
@@ -341,8 +344,8 @@ impl BrowserWindowView {
                 );
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.panel.keep_remote_task(task);
     }
 
     fn request_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
